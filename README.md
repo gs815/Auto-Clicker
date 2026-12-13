@@ -56,7 +56,15 @@ PyInstaller creates the rebuilt EXE in `dist`. The included `icon.ico` is embedd
 
 ## Screenshots
 
+### Main window
+
 ![Main window](screenshots/screenshot1.png)
 
-![Sequence editor](screenshots/screenshot2.png)
+### Compact mode
+
+![Compact mode](screenshots/screenshot2.png)
+
+### Sequence editor
+
+![Sequence editor](screenshots/screenshot3.png)
 
