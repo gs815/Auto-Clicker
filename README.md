@@ -53,3 +53,10 @@ python -m PyInstaller --clean --noconfirm --onefile --noconsole --name "Auto Cli
 ```
 
 PyInstaller creates the rebuilt EXE in `dist`. The included `icon.ico` is embedded in the EXE; `icon.png` is the original image. The standalone EXE includes Python, so Python does not need to be installed on the computer where it runs.
+
+## Screenshots
+
+![Main window](screenshots/screenshot1.png)
+
+![Sequence editor](screenshots/screenshot2.png)
+
