@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import json
 import queue
 import random
 import sys
 import threading
+import time
 import tkinter as tk
 from ctypes import wintypes
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 
 if sys.platform != "win32":
@@ -19,6 +21,7 @@ if sys.platform != "win32":
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+winmm = ctypes.WinDLL("winmm")
 ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
 
 INPUT_MOUSE = 0
@@ -116,6 +119,10 @@ user32.PostThreadMessageW.restype = wintypes.BOOL
 kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+winmm.timeBeginPeriod.argtypes = (wintypes.UINT,)
+winmm.timeBeginPeriod.restype = wintypes.UINT
+winmm.timeEndPeriod.argtypes = (wintypes.UINT,)
+winmm.timeEndPeriod.restype = wintypes.UINT
 
 
 def send_mouse(flags: int) -> None:
@@ -130,6 +137,205 @@ def send_key(vk: int, key_up: bool = False) -> None:
     event.ki = KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP if key_up else 0, 0, 0)
     if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(INPUT)) != 1:
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+class RepeaterWorker(threading.Thread):
+    """Runs one immutable repeat configuration without touching Tkinter."""
+
+    def __init__(self, config: dict, events: queue.Queue):
+        super().__init__(name="Auto Clicker repeater", daemon=False)
+        self.config = config
+        self.interval_lock = threading.Lock()
+        self.events = events
+        self.stop_event = threading.Event()
+        self.held_input = None
+        self.timer_resolution_requested = False
+
+    def request_stop(self):
+        self.stop_event.set()
+
+    def update_interval(self, variable, interval, minimum, maximum):
+        with self.interval_lock:
+            self.config["variable_interval"] = variable
+            self.config["interval"] = interval
+            self.config["interval_min"] = minimum
+            self.config["interval_max"] = maximum
+
+    def _interval_snapshot(self):
+        with self.interval_lock:
+            return (
+                self.config["variable_interval"], self.config["interval"],
+                self.config["interval_min"], self.config["interval_max"],
+            )
+
+    def run(self):
+        error = None
+        try:
+            initial_delay = self.config["initial_delay"]
+            if initial_delay and not self._wait_ms(initial_delay):
+                return
+            if self.stop_event.is_set():
+                return
+
+            # Improve short Event.wait() intervals for this active run only.
+            if self.config["sequence"] or self.config["action"] == "tap" or self.config["limit_mode"] == "duration":
+                self.timer_resolution_requested = winmm.timeBeginPeriod(1) == 0
+
+            self.events.put(("worker_started", self))
+            duration_deadline = None
+            if self.config["limit_mode"] == "duration":
+                duration_deadline = time.perf_counter() + self.config["limit_value"] / 1000.0
+
+            if self.config["sequence"]:
+                self._run_sequence(duration_deadline)
+            elif self.config["action"] == "hold":
+                if self._can_run(duration_deadline):
+                    identity = self._target_identity()
+                    self._press(identity, self.config["position"])
+                    self.held_input = identity
+                    if duration_deadline is None:
+                        self.stop_event.wait()
+                    else:
+                        self._wait_until(duration_deadline)
+            else:
+                self._run_taps(duration_deadline)
+        except Exception as caught:
+            error = caught
+        finally:
+            if self.held_input is not None:
+                try:
+                    self._release(self.held_input)
+                except Exception as caught:
+                    if error is None:
+                        error = caught
+                self.held_input = None
+            if self.timer_resolution_requested:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception as caught:
+                    if error is None:
+                        error = caught
+            self.events.put(("worker_finished", self, error))
+
+    def _can_run(self, duration_deadline):
+        return (
+            not self.stop_event.is_set()
+            and (duration_deadline is None or time.perf_counter() < duration_deadline)
+        )
+
+    def _wait_ms(self, milliseconds, duration_deadline=None):
+        deadline = time.perf_counter() + milliseconds / 1000.0
+        while True:
+            if self.stop_event.is_set():
+                return False
+            now = time.perf_counter()
+            if duration_deadline is not None and now >= duration_deadline:
+                return False
+            remaining = deadline - now
+            if remaining <= 0:
+                return True
+            if duration_deadline is not None:
+                remaining = min(remaining, duration_deadline - now)
+            if self.stop_event.wait(remaining):
+                return False
+
+    def _wait_until(self, deadline):
+        while not self.stop_event.is_set():
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return True
+            if self.stop_event.wait(remaining):
+                return False
+        return False
+
+    def _target_identity(self):
+        if self.config["target"] == "mouse":
+            return ("mouse", self.config["button"])
+        return ("keyboard", self.config["vk"])
+
+    @staticmethod
+    def _press(identity, position=None):
+        target, value = identity
+        if target == "mouse":
+            if position is not None and not user32.SetCursorPos(*position):
+                raise ctypes.WinError(ctypes.get_last_error())
+            flags = {
+                "left": MOUSEEVENTF_LEFTDOWN,
+                "right": MOUSEEVENTF_RIGHTDOWN,
+                "middle": MOUSEEVENTF_MIDDLEDOWN,
+            }
+            send_mouse(flags[value])
+        else:
+            send_key(value)
+
+    @staticmethod
+    def _release(identity):
+        target, value = identity
+        if target == "mouse":
+            flags = {
+                "left": MOUSEEVENTF_LEFTUP,
+                "right": MOUSEEVENTF_RIGHTUP,
+                "middle": MOUSEEVENTF_MIDDLEUP,
+            }
+            send_mouse(flags[value])
+        else:
+            send_key(value, key_up=True)
+
+    def _tap(self, identity, position=None):
+        self._press(identity, position)
+        self.held_input = identity
+        self._release(identity)
+        self.held_input = None
+
+    def _run_taps(self, duration_deadline):
+        count = 0
+        identity = self._target_identity()
+        position = self.config["position"]
+        while self._can_run(duration_deadline):
+            self._tap(identity, position)
+            count += 1
+            if self.config["limit_mode"] == "count" and count >= self.config["limit_value"]:
+                return
+            variable, fixed, minimum, maximum = self._interval_snapshot()
+            if variable:
+                interval = random.randint(minimum, maximum)
+            else:
+                interval = fixed
+            if not self._wait_ms(interval, duration_deadline):
+                return
+
+    def _run_sequence(self, duration_deadline):
+        steps = self.config["steps"]
+        index = 0
+        cycles = 0
+        while self._can_run(duration_deadline):
+            step = steps[index]
+            identity = (
+                ("mouse", step["button"])
+                if step["kind"] == "mouse"
+                else ("keyboard", step["vk"])
+            )
+            self._press(identity, step["position"])
+            self.held_input = identity
+            hold_ms = step["hold_ms"]
+            if hold_ms and not self._wait_ms(hold_ms, duration_deadline):
+                return
+            self._release(identity)
+            self.held_input = None
+
+            completed_cycle = index == len(steps) - 1
+            if completed_cycle and self.config["limit_mode"] == "count":
+                cycles += 1
+                if cycles >= self.config["limit_value"]:
+                    return
+
+            if step["variable_pause"]:
+                pause_ms = random.randint(step["pause_min_ms"], step["pause_max_ms"])
+            else:
+                pause_ms = step["pause_ms"]
+            if not self._wait_ms(max(1, pause_ms), duration_deadline):
+                return
+            index = (index + 1) % len(steps)
 
 
 def key_label(vk: int) -> str:
@@ -181,6 +387,9 @@ TEXT = {
         "step": "Step", "input": "Input", "hold_ms": "Hold (ms)", "pause_ms": "Pause after (ms)",
         "add_mouse_step": "Add mouse click", "add_key_step": "Add key press", "remove_step": "Remove",
         "move_up": "Up", "move_down": "Down", "apply_step": "Apply step", "done": "Done",
+        "import_sequence": "Import", "export_sequence": "Export", "json_files": "JSON files", "all_files": "All files",
+        "invalid_sequence_file": "This file is not a valid or supported sequence file.",
+        "sequence_file_error": "Could not access the sequence file.\n\n{}",
         "empty_sequence": "Add at least one step before starting.",
         "bad_sequence_timing": "Hold and pause values must be 0 to 3,600,000 ms; each maximum must be at least its minimum.",
         "sequence_timing": "Sequence timing",
@@ -217,6 +426,9 @@ TEXT = {
         "step": "Passo", "input": "Input", "hold_ms": "Durata (ms)", "pause_ms": "Pausa dopo (ms)",
         "add_mouse_step": "Aggiungi clic", "add_key_step": "Aggiungi tasto", "remove_step": "Rimuovi",
         "move_up": "Su", "move_down": "Giù", "apply_step": "Applica passo", "done": "Fine",
+        "import_sequence": "Importa", "export_sequence": "Esporta", "json_files": "File JSON", "all_files": "Tutti i file",
+        "invalid_sequence_file": "Il file non è una sequenza valida o supportata.",
+        "sequence_file_error": "Impossibile accedere al file della sequenza.\n\n{}",
         "empty_sequence": "Aggiungi almeno un passaggio prima di avviare.",
         "bad_sequence_timing": "Durate e pause devono essere da 0 a 3.600.000 ms; ogni massimo deve essere almeno pari al minimo.",
         "sequence_timing": "Tempi sequenza",
@@ -253,6 +465,9 @@ TEXT = {
         "step": "Paso", "input": "Entrada", "hold_ms": "Duración (ms)", "pause_ms": "Pausa después (ms)",
         "add_mouse_step": "Añadir clic", "add_key_step": "Añadir tecla", "remove_step": "Eliminar",
         "move_up": "Subir", "move_down": "Bajar", "apply_step": "Aplicar paso", "done": "Listo",
+        "import_sequence": "Importar", "export_sequence": "Exportar", "json_files": "Archivos JSON", "all_files": "Todos los archivos",
+        "invalid_sequence_file": "El archivo no es una secuencia válida o compatible.",
+        "sequence_file_error": "No se pudo acceder al archivo de secuencia.\n\n{}",
         "empty_sequence": "Añade al menos un paso antes de iniciar.",
         "bad_sequence_timing": "Las duraciones y pausas deben ser de 0 a 3.600.000 ms; cada máximo debe ser igual o mayor que su mínimo.",
         "sequence_timing": "Tiempos de secuencia",
@@ -289,6 +504,9 @@ TEXT = {
         "step": "Étape", "input": "Entrée", "hold_ms": "Durée (ms)", "pause_ms": "Pause après (ms)",
         "add_mouse_step": "Ajouter un clic", "add_key_step": "Ajouter une touche", "remove_step": "Supprimer",
         "move_up": "Monter", "move_down": "Descendre", "apply_step": "Appliquer", "done": "Terminé",
+        "import_sequence": "Importer", "export_sequence": "Exporter", "json_files": "Fichiers JSON", "all_files": "Tous les fichiers",
+        "invalid_sequence_file": "Ce fichier de séquence est invalide ou non pris en charge.",
+        "sequence_file_error": "Impossible d’accéder au fichier de séquence.\n\n{}",
         "empty_sequence": "Ajoutez au moins une étape avant de démarrer.",
         "bad_sequence_timing": "Les durées et pauses doivent être de 0 à 3 600 000 ms ; chaque maximum doit être au moins égal à son minimum.",
         "sequence_timing": "Temporisation de la séquence",
@@ -325,6 +543,9 @@ TEXT = {
         "step": "Schritt", "input": "Eingabe", "hold_ms": "Dauer (ms)", "pause_ms": "Pause danach (ms)",
         "add_mouse_step": "Mausklick hinzufügen", "add_key_step": "Taste hinzufügen", "remove_step": "Entfernen",
         "move_up": "Nach oben", "move_down": "Nach unten", "apply_step": "Übernehmen", "done": "Fertig",
+        "import_sequence": "Importieren", "export_sequence": "Exportieren", "json_files": "JSON-Dateien", "all_files": "Alle Dateien",
+        "invalid_sequence_file": "Die Sequenzdatei ist ungültig oder wird nicht unterstützt.",
+        "sequence_file_error": "Zugriff auf die Sequenzdatei nicht möglich.\n\n{}",
         "empty_sequence": "Füge vor dem Start mindestens einen Schritt hinzu.",
         "bad_sequence_timing": "Dauer und Pausen müssen 0 bis 3.600.000 ms betragen; jedes Maximum muss mindestens dem Minimum entsprechen.",
         "sequence_timing": "Sequenzzeiten",
@@ -361,6 +582,9 @@ TEXT = {
         "step": "Etapa", "input": "Entrada", "hold_ms": "Duração (ms)", "pause_ms": "Pausa depois (ms)",
         "add_mouse_step": "Adicionar clique", "add_key_step": "Adicionar tecla", "remove_step": "Remover",
         "move_up": "Mover para cima", "move_down": "Mover para baixo", "apply_step": "Aplicar etapa", "done": "Concluir",
+        "import_sequence": "Importar", "export_sequence": "Exportar", "json_files": "Arquivos JSON", "all_files": "Todos os arquivos",
+        "invalid_sequence_file": "O arquivo não é uma sequência válida ou compatível.",
+        "sequence_file_error": "Não foi possível acessar o arquivo da sequência.\n\n{}",
         "empty_sequence": "Adicione pelo menos uma etapa antes de iniciar.",
         "bad_sequence_timing": "Durações e pausas devem ser de 0 a 3.600.000 ms; cada máximo deve ser igual ou maior que o mínimo.",
         "sequence_timing": "Tempos da sequência",
@@ -397,6 +621,9 @@ TEXT = {
         "step": "步骤", "input": "输入", "hold_ms": "按住（毫秒）", "pause_ms": "之后暂停（毫秒）",
         "add_mouse_step": "添加鼠标点击", "add_key_step": "添加按键", "remove_step": "删除",
         "move_up": "上移", "move_down": "下移", "apply_step": "应用步骤", "done": "完成",
+        "import_sequence": "导入", "export_sequence": "导出", "json_files": "JSON 文件", "all_files": "所有文件",
+        "invalid_sequence_file": "此序列文件无效或不受支持。",
+        "sequence_file_error": "无法访问序列文件。\n\n{}",
         "empty_sequence": "开始前请至少添加一个步骤。",
         "bad_sequence_timing": "持续时间和暂停须为 0 到 3,600,000 毫秒；最大值不能小于最小值。",
         "sequence_timing": "序列间隔",
@@ -433,6 +660,9 @@ TEXT = {
         "step": "ステップ", "input": "入力", "hold_ms": "長押し（ms）", "pause_ms": "後の待機（ms）",
         "add_mouse_step": "クリックを追加", "add_key_step": "キーを追加", "remove_step": "削除",
         "move_up": "上へ", "move_down": "下へ", "apply_step": "適用", "done": "完了",
+        "import_sequence": "インポート", "export_sequence": "エクスポート", "json_files": "JSON ファイル", "all_files": "すべてのファイル",
+        "invalid_sequence_file": "シーケンスファイルが無効か、対応していません。",
+        "sequence_file_error": "シーケンスファイルにアクセスできません。\n\n{}",
         "empty_sequence": "開始する前にステップを1つ以上追加してください。",
         "bad_sequence_timing": "長押し時間と待機時間は0～3,600,000 msです。最大値は最小値以上にしてください。",
         "sequence_timing": "シーケンスのタイミング",
@@ -469,6 +699,9 @@ TEXT = {
         "step": "Шаг", "input": "Ввод", "hold_ms": "Длительность (мс)", "pause_ms": "Пауза после (мс)",
         "add_mouse_step": "Добавить клик", "add_key_step": "Добавить клавишу", "remove_step": "Удалить",
         "move_up": "Вверх", "move_down": "Вниз", "apply_step": "Применить", "done": "Готово",
+        "import_sequence": "Импорт", "export_sequence": "Экспорт", "json_files": "Файлы JSON", "all_files": "Все файлы",
+        "invalid_sequence_file": "Файл последовательности недействителен или не поддерживается.",
+        "sequence_file_error": "Не удалось получить доступ к файлу последовательности.\n\n{}",
         "empty_sequence": "Добавьте хотя бы один шаг перед запуском.",
         "bad_sequence_timing": "Длительность и пауза должны быть от 0 до 3 600 000 мс; максимум не может быть меньше минимума.",
         "sequence_timing": "Время последовательности",
@@ -505,6 +738,9 @@ TEXT = {
         "step": "चरण", "input": "इनपुट", "hold_ms": "दबाव अवधि (ms)", "pause_ms": "बाद का विराम (ms)",
         "add_mouse_step": "माउस क्लिक जोड़ें", "add_key_step": "कुंजी जोड़ें", "remove_step": "हटाएँ",
         "move_up": "ऊपर", "move_down": "नीचे", "apply_step": "लागू करें", "done": "हो गया",
+        "import_sequence": "आयात", "export_sequence": "निर्यात", "json_files": "JSON फ़ाइलें", "all_files": "सभी फ़ाइलें",
+        "invalid_sequence_file": "यह मान्य या समर्थित क्रम फ़ाइल नहीं है।",
+        "sequence_file_error": "क्रम फ़ाइल तक पहुँचा नहीं जा सका।\n\n{}",
         "empty_sequence": "शुरू करने से पहले कम से कम एक चरण जोड़ें।",
         "bad_sequence_timing": "अवधि और विराम 0 से 3,600,000 ms तक हों; अधिकतम मान न्यूनतम से कम नहीं होना चाहिए।",
         "sequence_timing": "क्रम का समय",
@@ -654,7 +890,6 @@ class AutoClicker:
         self.status = tk.StringVar(value="")
         self.sequence_enabled = False
         self.sequence_steps: list[dict] = []
-        self.sequence_index = 0
         self.sequence_editor = None
         self.sequence_selected_index = None
         self.sequence_capture_index = None
@@ -677,16 +912,15 @@ class AutoClicker:
         self.down_keys: set[int] = set()
         self.active = False
         self.closing = False
-        self.after_id = None
-        self.limit_after_id = None
-        self.pending_after_id = None
         self.pending_delay_ms = 0
-        self.held_input = None
-        self.run_limit_mode = None
-        self.run_limit_value = 0
-        self.run_count = 0
+        self.run_worker = None
         self.capture_timeout = None
         self.incoming_events: queue.Queue = queue.Queue()
+
+        self.interval.trace_add("write", self._interval_values_changed)
+        self.interval_min.trace_add("write", self._interval_values_changed)
+        self.interval_max.trace_add("write", self._interval_values_changed)
+        self.variable_interval.trace_add("write", self._interval_values_changed)
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -1354,6 +1588,26 @@ class AutoClicker:
         self._refresh_action()
         self._clear_focus()
 
+    def _interval_values_changed(self, *_args):
+        worker = self.run_worker
+        if worker is None or not worker.is_alive() or self.sequence_enabled:
+            return
+        try:
+            if self.variable_interval.get():
+                minimum = int(self.interval_min.get().strip())
+                maximum = int(self.interval_max.get().strip())
+                if not 1 <= minimum <= maximum <= 3_600_000:
+                    return
+                worker.update_interval(True, minimum, minimum, maximum)
+            else:
+                interval = int(self.interval.get().strip())
+                if not 1 <= interval <= 3_600_000:
+                    return
+                worker.update_interval(False, interval, interval, interval)
+        except ValueError:
+            # Keep the last valid timing while a field is being edited.
+            return
+
     def _toggle_sequence(self, _event=None):
         self.stop()
         if not self.sequence_enabled and not self.sequence_steps:
@@ -1508,6 +1762,14 @@ class AutoClicker:
 
         bottom = ttk.Frame(body)
         bottom.pack(fill="x", pady=(12, 0))
+        self.sequence_import_button = ttk.Button(
+            bottom, text="", command=self._import_sequence,
+        )
+        self.sequence_import_button.pack(side="left")
+        self.sequence_export_button = ttk.Button(
+            bottom, text="", command=self._export_sequence,
+        )
+        self.sequence_export_button.pack(side="left", padx=(7, 0))
         self.sequence_done_button = ttk.Button(bottom, text="", style="Primary.TButton", command=self._close_sequence_editor)
         self.sequence_done_button.pack(side="right")
 
@@ -1541,9 +1803,154 @@ class AutoClicker:
         self.sequence_pause_min_label.configure(text=t["min"])
         self.sequence_pause_max_label.configure(text=t["max"])
         self.sequence_apply_button.configure(text=t["apply_step"])
+        self.sequence_import_button.configure(text=t["import_sequence"])
+        self.sequence_export_button.configure(text=t["export_sequence"])
         self.sequence_done_button.configure(text=t["done"])
         self._refresh_capture_buttons()
         self._render_sequence_rows(self.sequence_selected_index)
+
+    @staticmethod
+    def _sequence_file_integer(value, minimum, maximum):
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ValueError("Invalid integer value")
+        return value
+
+    @classmethod
+    def _parse_sequence_file(cls, document):
+        if not isinstance(document, dict):
+            raise ValueError("Invalid document")
+        if document.get("format") != "auto-clicker-sequence" or type(document.get("version")) is not int or document["version"] != 1:
+            raise ValueError("Unsupported sequence format")
+        steps = document.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("The sequence has no steps")
+
+        imported = []
+        for raw_step in steps:
+            if not isinstance(raw_step, dict):
+                raise ValueError("Invalid step")
+            kind = raw_step.get("type")
+            if kind not in ("mouse", "keyboard"):
+                raise ValueError("Invalid step type")
+            hold_ms = cls._sequence_file_integer(raw_step.get("hold_ms"), 0, 3_600_000)
+            pause_ms = cls._sequence_file_integer(raw_step.get("pause_ms"), 0, 3_600_000)
+            variable_pause = raw_step.get("variable_pause", False)
+            if type(variable_pause) is not bool:
+                raise ValueError("Invalid variable pause setting")
+            if variable_pause:
+                pause_min_ms = cls._sequence_file_integer(raw_step.get("pause_min_ms"), 0, 3_600_000)
+                pause_max_ms = cls._sequence_file_integer(raw_step.get("pause_max_ms"), 0, 3_600_000)
+                if pause_min_ms > pause_max_ms:
+                    raise ValueError("Invalid variable pause range")
+                pause_ms = pause_min_ms
+            else:
+                pause_min_ms = pause_max_ms = pause_ms
+
+            step = {
+                "kind": kind,
+                "button": "left",
+                "vk": 0x20,
+                "hold_ms": hold_ms,
+                "pause_ms": pause_ms,
+                "variable_pause": variable_pause,
+                "pause_min_ms": pause_min_ms,
+                "pause_max_ms": pause_max_ms,
+                "position": None,
+            }
+            if kind == "mouse":
+                button = raw_step.get("button")
+                if button not in ("left", "right", "middle"):
+                    raise ValueError("Invalid mouse button")
+                position = raw_step.get("position")
+                if position is not None:
+                    if not isinstance(position, list) or len(position) != 2:
+                        raise ValueError("Invalid screen position")
+                    step["position"] = tuple(
+                        cls._sequence_file_integer(coordinate, -2_147_483_648, 2_147_483_647)
+                        for coordinate in position
+                    )
+                step["button"] = button
+            else:
+                vk = cls._sequence_file_integer(raw_step.get("vk"), 1, 255)
+                if vk in MODIFIER_KEYS or raw_step.get("position") is not None:
+                    raise ValueError("Invalid keyboard input")
+                step["vk"] = vk
+            imported.append(step)
+        return imported
+
+    def _export_sequence(self):
+        if self.capture_kind is not None:
+            self._cancel_capture()
+        if not self._apply_sequence_editor_values():
+            return
+        if not self.sequence_steps:
+            messagebox.showerror(self.t("sequence_editor"), self.t("empty_sequence"), parent=self.sequence_editor)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.sequence_editor,
+            title=self.t("export_sequence"),
+            defaultextension=".json",
+            initialfile="sequence.json",
+            filetypes=((self.t("json_files"), "*.json"), (self.t("all_files"), "*.*")),
+        )
+        if not path:
+            return
+        document_steps = []
+        for step in self.sequence_steps:
+            data = {
+                "type": step["kind"],
+                "hold_ms": step["hold_ms"],
+                "pause_ms": step["pause_ms"],
+                "variable_pause": bool(step.get("variable_pause", False)),
+                "pause_min_ms": step.get("pause_min_ms", step["pause_ms"]),
+                "pause_max_ms": step.get("pause_max_ms", step["pause_ms"]),
+            }
+            if step["kind"] == "mouse":
+                data["button"] = step["button"]
+                position = step.get("position")
+                data["position"] = list(position) if position is not None else None
+            else:
+                data["vk"] = step["vk"]
+            document_steps.append(data)
+        document = {"format": "auto-clicker-sequence", "version": 1, "steps": document_steps}
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as sequence_file:
+                json.dump(document, sequence_file, ensure_ascii=False, indent=2)
+                sequence_file.write("\n")
+        except OSError as error:
+            messagebox.showerror(
+                self.t("sequence_editor"), self.t("sequence_file_error").format(error),
+                parent=self.sequence_editor,
+            )
+
+    def _import_sequence(self):
+        if self.capture_kind is not None:
+            self._cancel_capture()
+        path = filedialog.askopenfilename(
+            parent=self.sequence_editor,
+            title=self.t("import_sequence"),
+            filetypes=((self.t("json_files"), "*.json"), (self.t("all_files"), "*.*")),
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as sequence_file:
+                document = json.load(sequence_file)
+            imported_steps = self._parse_sequence_file(document)
+        except (json.JSONDecodeError, UnicodeError, ValueError, TypeError, KeyError):
+            messagebox.showerror(
+                self.t("sequence_editor"), self.t("invalid_sequence_file"),
+                parent=self.sequence_editor,
+            )
+            return
+        except OSError as error:
+            messagebox.showerror(
+                self.t("sequence_editor"), self.t("sequence_file_error").format(error),
+                parent=self.sequence_editor,
+            )
+            return
+        self.sequence_steps = imported_steps
+        self._render_sequence_rows(0)
 
     def _render_sequence_rows(self, selected_index=None):
         if self.sequence_editor is None:
@@ -1981,7 +2388,7 @@ class AutoClicker:
     def _refresh_status(self):
         if self.position_picker:
             self.status.set(self.t("position_hint"))
-        elif self.pending_after_id is not None:
+        elif self.active and self.pending_delay_ms > 0:
             self.status.set(self.t("starting").format(self.pending_delay_ms, key_label(self.hotkey_vk)))
         else:
             state = "running" if self.active else "ready"
@@ -1989,6 +2396,19 @@ class AutoClicker:
 
     def _keyboard_event(self, vk: int, is_down: bool):
         self.incoming_events.put(("key", vk, is_down))
+        # A stop request is thread-safe and avoids waiting for the UI's 25 ms event poll.
+        # Capturing a key and the position picker retain their existing priority over the hotkey.
+        if (
+            is_down
+            and vk == self.hotkey_vk
+            and self.active
+            and not self.capture_kind
+            and not self.position_picker
+            and self.sequence_editor is None
+        ):
+            worker = self.run_worker
+            if worker is not None:
+                worker.request_stop()
         return vk == 0x1B and is_down and self.position_capture_requested.is_set()
 
     def _drain_events(self):
@@ -2001,6 +2421,23 @@ class AutoClicker:
                 break
             if event[0] == "position":
                 self._finish_position_pick(event[1], event[2])
+                continue
+            if event[0] == "worker_started":
+                if event[1] is self.run_worker and self.active:
+                    self.pending_delay_ms = 0
+                    self._refresh_status()
+                continue
+            if event[0] == "worker_finished":
+                worker, error = event[1], event[2]
+                if worker is self.run_worker:
+                    self.run_worker = None
+                    self.active = False
+                    self.pending_delay_ms = 0
+                    self._refresh_status()
+                    if error is not None and not self.closing:
+                        messagebox.showerror(
+                            self.t("title"), self.t("send_error").format(error), parent=self.root,
+                        )
                 continue
             _, vk, is_down = event
             if is_down:
@@ -2106,205 +2543,81 @@ class AutoClicker:
         if needs_position and self.position_enabled and self.position_coordinates is None:
             messagebox.showerror(self.t("title"), self.t("position_required"), parent=self.root)
             return
-        self.active = True
-        self.sequence_index = 0
-        self.run_limit_mode = self.limit_mode.get() if self.limit_enabled.get() else None
-        self.run_limit_value = limit_value
-        self.run_count = 0
-        if delay:
-            self.pending_delay_ms = delay
-            self.pending_after_id = self.root.after(delay, self._begin_run)
-            self._refresh_status()
+        variable_interval = self.variable_interval.get()
+        if self.sequence_enabled or self.action.get() == "hold":
+            interval = interval_min = interval_max = 100
+            variable_interval = False
+        elif variable_interval:
+            interval_min = int(self.interval_min.get().strip())
+            interval_max = int(self.interval_max.get().strip())
+            interval = interval_min
         else:
-            self._begin_run()
-
-    def _begin_run(self):
-        self.pending_after_id = None
-        self.pending_delay_ms = 0
-        if not self.active or self.closing:
-            return
+            interval = int(self.interval.get().strip())
+            interval_min = interval_max = interval
+        steps = tuple({
+            "kind": step["kind"],
+            "button": step.get("button", "left"),
+            "vk": int(step.get("vk", self.target_vk)),
+            "hold_ms": int(step["hold_ms"]),
+            "pause_ms": int(step["pause_ms"]),
+            "variable_pause": bool(step.get("variable_pause", False)),
+            "pause_min_ms": int(step.get("pause_min_ms", step["pause_ms"])),
+            "pause_max_ms": int(step.get("pause_max_ms", step["pause_ms"])),
+            "position": tuple(step["position"]) if step.get("position") is not None else None,
+        } for step in self.sequence_steps) if self.sequence_enabled else ()
+        config = {
+            "initial_delay": delay,
+            "target": self.target.get(),
+            "button": self.mouse_button.get(),
+            "vk": self.target_vk,
+            "position": tuple(self.position_coordinates) if self.position_enabled and self.position_coordinates else None,
+            "action": self.action.get(),
+            "interval": interval,
+            "variable_interval": variable_interval,
+            "interval_min": interval_min,
+            "interval_max": interval_max,
+            "sequence": self.sequence_enabled,
+            "steps": steps,
+            "limit_mode": self.limit_mode.get() if self.limit_enabled.get() else None,
+            "limit_value": limit_value,
+        }
+        worker = RepeaterWorker(config, self.incoming_events)
+        self.active = True
+        self.run_worker = worker
+        self.pending_delay_ms = delay
         try:
-            if self.run_limit_mode == "duration":
-                self.limit_after_id = self.root.after(self.run_limit_value, self._limit_time_reached)
-            if self.sequence_enabled:
-                self._run_sequence_step()
-            elif self.action.get() == "hold":
-                self._press_target()
-                self.held_input = self._target_identity()
-            else:
-                self._repeat_once()
-        except (OSError, RuntimeError) as error:
-            self._fail(error)
+            worker.start()
+        except RuntimeError as error:
+            self.run_worker = None
+            self.active = False
+            self.pending_delay_ms = 0
+            messagebox.showerror(self.t("title"), self.t("send_error").format(error), parent=self.root)
+            self._refresh_status()
+            return
         self._refresh_status()
 
-    def _limit_time_reached(self):
-        self.limit_after_id = None
-        if self.active:
-            self.stop()
-
-    def _press_sequence_step(self, step):
-        if step["kind"] == "mouse":
-            self._move_to_position(step.get("position"))
-            flags = {
-                "left": MOUSEEVENTF_LEFTDOWN,
-                "right": MOUSEEVENTF_RIGHTDOWN,
-                "middle": MOUSEEVENTF_MIDDLEDOWN,
-            }
-            send_mouse(flags[step["button"]])
-        else:
-            send_key(step["vk"])
-
-    def _run_sequence_step(self):
-        self.after_id = None
-        if not self.active or self.closing:
-            return
-        if not self.sequence_steps:
-            self.active = False
-            self._refresh_status()
-            return
-        self.sequence_index %= len(self.sequence_steps)
-        step = self.sequence_steps[self.sequence_index]
-        identity = ("mouse", step["button"]) if step["kind"] == "mouse" else ("keyboard", step["vk"])
-        try:
-            self._press_sequence_step(step)
-            self.held_input = identity
-            hold_ms = int(step["hold_ms"])
-            if hold_ms:
-                self.after_id = self.root.after(hold_ms, self._complete_sequence_step)
-            else:
-                self._complete_sequence_step()
-        except (OSError, RuntimeError, ValueError, tk.TclError) as error:
-            self._fail(error)
-
-    def _complete_sequence_step(self):
-        self.after_id = None
-        if not self.active or self.closing:
-            return
-        try:
-            if self.held_input is not None:
-                self._release_target(self.held_input)
-                self.held_input = None
-            step = self.sequence_steps[self.sequence_index]
-            completed_cycle = self.sequence_index == len(self.sequence_steps) - 1
-            if completed_cycle and self.run_limit_mode == "count":
-                self.run_count += 1
-                if self.run_count >= self.run_limit_value:
-                    self.stop()
-                    return
-            if step.get("variable_pause", False):
-                pause_ms = random.randint(
-                    int(step.get("pause_min_ms", step["pause_ms"])),
-                    int(step.get("pause_max_ms", step["pause_ms"])),
-                )
-            else:
-                pause_ms = int(step["pause_ms"])
-            self.sequence_index = (self.sequence_index + 1) % len(self.sequence_steps)
-            self.after_id = self.root.after(max(1, pause_ms), self._run_sequence_step)
-        except (OSError, RuntimeError, ValueError, IndexError, tk.TclError) as error:
-            self._fail(error)
-
-    def _target_identity(self):
-        return (self.target.get(), self.mouse_button.get() if self.target.get() == "mouse" else self.target_vk)
-
-    def _press_target(self):
-        if self.target.get() == "mouse":
-            self._move_to_selected_position()
-            flags = {"left": MOUSEEVENTF_LEFTDOWN, "right": MOUSEEVENTF_RIGHTDOWN, "middle": MOUSEEVENTF_MIDDLEDOWN}
-            send_mouse(flags[self.mouse_button.get()])
-        else:
-            send_key(self.target_vk)
-
-    def _release_target(self, identity):
-        target, value = identity
-        if target == "mouse":
-            flags = {"left": MOUSEEVENTF_LEFTUP, "right": MOUSEEVENTF_RIGHTUP, "middle": MOUSEEVENTF_MIDDLEUP}
-            send_mouse(flags[value])
-        else:
-            send_key(value, key_up=True)
-
-    def _move_to_selected_position(self):
-        if self.position_enabled and self.position_coordinates is not None:
-            self._move_to_position(self.position_coordinates)
-
-    @staticmethod
-    def _move_to_position(position):
-        if position is not None:
-            if not user32.SetCursorPos(*position):
-                raise ctypes.WinError(ctypes.get_last_error())
-
-    def _repeat_once(self):
-        self.after_id = None
-        if not self.active or self.closing:
-            return
-        try:
-            self._tap_target()
-            if self.run_limit_mode == "count":
-                self.run_count += 1
-                if self.run_count >= self.run_limit_value:
-                    self.stop()
-                    return
-            if self.variable_interval.get():
-                delay = random.randint(
-                    int(self.interval_min.get().strip()), int(self.interval_max.get().strip()),
-                )
-            else:
-                delay = int(self.interval.get().strip())
-            delay = max(1, delay)
-            self.after_id = self.root.after(delay, self._repeat_once)
-        except (OSError, RuntimeError, ValueError) as error:
-            self._fail(error)
-
-    def _tap_target(self):
-        identity = self._target_identity()
-        self._press_target()
-        self.held_input = identity
-        self._release_target(identity)
-        self.held_input = None
-
     def stop(self):
-        if not self.active and not self.held_input:
+        worker = self.run_worker
+        if not self.active and worker is None:
+            self.pending_delay_ms = 0
             self._refresh_status()
             return
         self.active = False
-        if self.after_id:
-            try:
-                self.root.after_cancel(self.after_id)
-            except tk.TclError:
-                pass
-            self.after_id = None
-        if self.pending_after_id is not None:
-            try:
-                self.root.after_cancel(self.pending_after_id)
-            except tk.TclError:
-                pass
-            self.pending_after_id = None
-            self.pending_delay_ms = 0
-        if self.limit_after_id is not None:
-            try:
-                self.root.after_cancel(self.limit_after_id)
-            except tk.TclError:
-                pass
-            self.limit_after_id = None
-        if self.held_input:
-            try:
-                self._release_target(self.held_input)
-            except OSError:
-                pass
-            self.held_input = None
+        self.pending_delay_ms = 0
+        if worker is not None:
+            worker.request_stop()
+            if worker is not threading.current_thread():
+                worker.join()
+            if self.run_worker is worker:
+                self.run_worker = None
         self._refresh_status()
 
-    def _fail(self, error):
-        self.stop()
-        if not self.closing:
-            messagebox.showerror(self.t("title"), self.t("send_error").format(error), parent=self.root)
-
     def _emergency_release(self):
-        if self.held_input:
-            try:
-                self._release_target(self.held_input)
-            except Exception:
-                pass
-            self.held_input = None
+        worker = self.run_worker
+        if worker is not None:
+            worker.request_stop()
+            if worker is not threading.current_thread():
+                worker.join()
 
     def close(self):
         if self.closing:
