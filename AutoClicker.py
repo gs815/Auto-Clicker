@@ -44,6 +44,8 @@ WM_LBUTTONUP = 0x0202
 WM_QUIT = 0x0012
 MODIFIER_KEYS = {0x10, 0x11, 0x12, 0x5B, 0x5C}
 LLMHF_INJECTED = 0x00000001
+MAX_SEQUENCE_FILE_BYTES = 2 * 1024 * 1024
+MAX_SEQUENCE_STEPS = 10_000
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -106,6 +108,12 @@ user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
 user32.SendInput.restype = wintypes.UINT
 user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
 user32.SetCursorPos.restype = wintypes.BOOL
+try:
+    set_physical_cursor_pos = user32.SetPhysicalCursorPos
+except AttributeError:
+    set_physical_cursor_pos = user32.SetCursorPos
+set_physical_cursor_pos.argtypes = (ctypes.c_int, ctypes.c_int)
+set_physical_cursor_pos.restype = wintypes.BOOL
 user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD)
 user32.SetWindowsHookExW.restype = wintypes.HHOOK
 user32.CallNextHookEx.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
@@ -150,6 +158,7 @@ class RepeaterWorker(threading.Thread):
         self.stop_event = threading.Event()
         self.held_input = None
         self.timer_resolution_requested = False
+        self.error = None
 
     def request_stop(self):
         self.stop_event.set()
@@ -211,10 +220,13 @@ class RepeaterWorker(threading.Thread):
                 self.held_input = None
             if self.timer_resolution_requested:
                 try:
-                    winmm.timeEndPeriod(1)
+                    result = winmm.timeEndPeriod(1)
+                    if result != 0 and error is None:
+                        error = OSError(f"timeEndPeriod failed with code {result}")
                 except Exception as caught:
                     if error is None:
                         error = caught
+            self.error = error
             self.events.put(("worker_finished", self, error))
 
     def _can_run(self, duration_deadline):
@@ -225,6 +237,9 @@ class RepeaterWorker(threading.Thread):
 
     def _wait_ms(self, milliseconds, duration_deadline=None):
         deadline = time.perf_counter() + milliseconds / 1000.0
+        return self._wait_until(deadline, duration_deadline)
+
+    def _wait_until(self, deadline, duration_deadline=None):
         while True:
             if self.stop_event.is_set():
                 return False
@@ -239,15 +254,6 @@ class RepeaterWorker(threading.Thread):
             if self.stop_event.wait(remaining):
                 return False
 
-    def _wait_until(self, deadline):
-        while not self.stop_event.is_set():
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0:
-                return True
-            if self.stop_event.wait(remaining):
-                return False
-        return False
-
     def _target_identity(self):
         if self.config["target"] == "mouse":
             return ("mouse", self.config["button"])
@@ -257,7 +263,7 @@ class RepeaterWorker(threading.Thread):
     def _press(identity, position=None):
         target, value = identity
         if target == "mouse":
-            if position is not None and not user32.SetCursorPos(*position):
+            if position is not None and not set_physical_cursor_pos(*position):
                 raise ctypes.WinError(ctypes.get_last_error())
             flags = {
                 "left": MOUSEEVENTF_LEFTDOWN,
@@ -291,7 +297,12 @@ class RepeaterWorker(threading.Thread):
         count = 0
         identity = self._target_identity()
         position = self.config["position"]
+        next_deadline = None
         while self._can_run(duration_deadline):
+            if next_deadline is not None and not self._wait_until(next_deadline, duration_deadline):
+                return
+            if not self._can_run(duration_deadline):
+                return
             self._tap(identity, position)
             count += 1
             if self.config["limit_mode"] == "count" and count >= self.config["limit_value"]:
@@ -301,8 +312,14 @@ class RepeaterWorker(threading.Thread):
                 interval = random.randint(minimum, maximum)
             else:
                 interval = fixed
-            if not self._wait_ms(interval, duration_deadline):
-                return
+            now = time.perf_counter()
+            interval_seconds = interval / 1000.0
+            if next_deadline is None:
+                next_deadline = now
+            next_deadline += interval_seconds
+            # Skip overdue slots instead of creating a catch-up burst.
+            if next_deadline <= now:
+                next_deadline = now + interval_seconds
 
     def _run_sequence(self, duration_deadline):
         steps = self.config["steps"]
@@ -1824,6 +1841,8 @@ class AutoClicker:
         steps = document.get("steps")
         if not isinstance(steps, list) or not steps:
             raise ValueError("The sequence has no steps")
+        if len(steps) > MAX_SEQUENCE_STEPS:
+            raise ValueError("The sequence has too many steps")
 
         imported = []
         for raw_step in steps:
@@ -1914,10 +1933,14 @@ class AutoClicker:
             document_steps.append(data)
         document = {"format": "auto-clicker-sequence", "version": 1, "steps": document_steps}
         try:
-            with open(path, "w", encoding="utf-8", newline="\n") as sequence_file:
-                json.dump(document, sequence_file, ensure_ascii=False, indent=2)
-                sequence_file.write("\n")
-        except OSError as error:
+            if len(document_steps) > MAX_SEQUENCE_STEPS:
+                raise ValueError("The sequence has too many steps")
+            serialized = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            if len(serialized) > MAX_SEQUENCE_FILE_BYTES:
+                raise ValueError("The sequence file exceeds the supported size limit")
+            with open(path, "wb") as sequence_file:
+                sequence_file.write(serialized)
+        except (OSError, ValueError) as error:
             messagebox.showerror(
                 self.t("sequence_editor"), self.t("sequence_file_error").format(error),
                 parent=self.sequence_editor,
@@ -1934,10 +1957,13 @@ class AutoClicker:
         if not path:
             return
         try:
-            with open(path, "r", encoding="utf-8") as sequence_file:
-                document = json.load(sequence_file)
+            with open(path, "rb") as sequence_file:
+                raw_document = sequence_file.read(MAX_SEQUENCE_FILE_BYTES + 1)
+            if len(raw_document) > MAX_SEQUENCE_FILE_BYTES:
+                raise ValueError("The sequence file exceeds the supported size limit")
+            document = json.loads(raw_document.decode("utf-8"))
             imported_steps = self._parse_sequence_file(document)
-        except (json.JSONDecodeError, UnicodeError, ValueError, TypeError, KeyError):
+        except (json.JSONDecodeError, UnicodeError, ValueError, TypeError, KeyError, RecursionError):
             messagebox.showerror(
                 self.t("sequence_editor"), self.t("invalid_sequence_file"),
                 parent=self.sequence_editor,
@@ -2611,6 +2637,10 @@ class AutoClicker:
             if self.run_worker is worker:
                 self.run_worker = None
         self._refresh_status()
+        if worker is not None and worker.error is not None and not self.closing:
+            messagebox.showerror(
+                self.t("title"), self.t("send_error").format(worker.error), parent=self.root,
+            )
 
     def _emergency_release(self):
         worker = self.run_worker
@@ -2635,8 +2665,32 @@ class AutoClicker:
 
 def main():
     root = tk.Tk()
-    AutoClicker(root)
-    root.mainloop()
+    app = None
+    try:
+        app = AutoClicker(root)
+        root.mainloop()
+    finally:
+        if app is not None:
+            try:
+                app._emergency_release()
+                app.close()
+            except Exception:
+                # Preserve best-effort input release even if Tk has already
+                # become unavailable while the event loop was unwinding.
+                app._emergency_release()
+                try:
+                    app.hook.close()
+                except Exception:
+                    pass
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+        else:
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
 
 
 if __name__ == "__main__":
